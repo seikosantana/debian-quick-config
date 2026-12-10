@@ -39,6 +39,7 @@ If you run it as root, it asks which user to configure.
 | github | git, GitHub CLI, git identity, GitHub login, agent co-author lines |
 | agents | Claude Code, Codex, OpenCode, Herdr |
 | plugins | Ponytail, context-mode, and one Playwright MCP server shared by the agents |
+| apps | FreeCAD, SolidCraft and the ArtCraft suite, by profile (office, CAD, creative, multimedia, 3D) or one by one |
 
 ## Security notes
 

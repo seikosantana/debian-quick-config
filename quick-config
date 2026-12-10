@@ -929,6 +929,235 @@ plugins_menu() {
     done
 }
 
+# ---------- apps ----------
+
+# name | profile | description
+APPS='wordcraft|office|Word processor
+gridcraft|office|Spreadsheets
+deckcraft|office|Slide presentations
+pdfcraft|office|PDF workbench
+freecad|cad|FreeCAD, parametric 3D modeler
+solidcraft|cad|Parametric 3D CAD
+cadcraft|cad|2D drafting and design
+photocraft|creative|Image editor
+vectorcraft|creative|Vector illustration
+figcraft|creative|Interface design
+designcraft|creative|Page layout and publishing
+lightcraft|creative|Photo library and development
+filmcraft|multimedia|Video editing
+soundcraft|multimedia|Audio recording and mixing
+effectcraft|multimedia|Motion graphics and effects
+anicraft|multimedia|2D vector animation
+texturecraft|3d|3D texture painting
+materialcraft|3d|Procedural materials
+craft-anything|other|Learn how software works, build your own'
+
+PROFILES=(
+    office "Documents, sheets, slides, PDF"
+    cad "FreeCAD, SolidCraft, CADCraft"
+    creative "Images, vector, UI, layout, photos"
+    multimedia "Video, audio, motion, animation"
+    3d "Textures and materials"
+)
+
+app_repo() {
+    case $1 in
+        solidcraft) echo tangency-labs/solidcraft ;;
+        freecad) echo FreeCAD/FreeCAD ;;
+        *) echo "storytold/$1" ;;
+    esac
+}
+
+latest_tag() { # follows the redirect, so it does not use GitHub's rate-limited API
+    local url
+    url=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$(app_repo "$1")/releases/latest") || return 1
+    [[ $url == */releases/tag/* ]] && echo "${url##*/}"
+}
+
+# sets URL, FILE and SUMS for: app_asset APP desktop|cli
+app_asset() {
+    local app=$1 kind=$2 tag v base arch
+    arch=$(uname -m)
+    tag=$(latest_tag "$app") || return 1
+    v=${tag#v}
+    base=https://github.com/$(app_repo "$app")/releases/download/$tag
+    SUMS=$base/SHA256SUMS.txt
+    case $app:$kind in
+        # no checksum file there: use the digest GitHub records for the release
+        freecad:desktop) FILE=FreeCAD_$v-Linux-$arch.AppImage; SUMS=api:https://api.github.com/repos/FreeCAD/FreeCAD/releases/tags/$tag ;;
+        freecad:cli) return 1 ;;
+        *:desktop) FILE=$app-$v-linux-$arch.deb ;;
+        solidcraft:cli | pdfcraft:cli) FILE=$app-cli-$v-linux-$arch.tar.gz ;;
+        *:cli) FILE=$app-$v-linux-$arch.tar.gz ;;
+    esac
+    URL=$base/$FILE
+}
+
+url_mb() {
+    local n
+    n=$(curl -fsSLI "$1" | tr -d '\r' | awk 'tolower($1) == "content-length:" { n = $2 } END { print n + 0 }')
+    echo $((n / 1000000))
+}
+
+# download into the current folder and check it against the publisher's checksum
+fetch_checked() {
+    curl -fL --retry 5 --retry-all-errors --progress-bar -o "$FILE" "$URL" || return 1
+    if [[ $SUMS == api:* ]]; then
+        curl -fsSL "${SUMS#api:}" |
+            jq -r --arg f "$FILE" '.assets[] | select(.name == $f) | .digest | sub("^sha256:"; "") + "  " + $f'
+    else
+        curl -fsSL "$SUMS" | awk -v f="$FILE" '$2 == f || $2 == "*" f { print $1 "  " f }'
+    fi |
+        sha256sum -c - || { echo "Checksum check failed for $FILE."; rm -f "$FILE"; return 1; }
+}
+
+install_desktop() {
+    local app=$1 dir
+    app_asset "$app" desktop || return 1
+    dir=$(mktemp -d -p /var/tmp) || return 1
+    chmod 755 "$dir" # apt reads the .deb as its own user
+    (
+        cd "$dir" && fetch_checked || exit 1
+        if [ "$app" = freecad ]; then
+            apt-get install -y "$(apt-cache show libfuse2t64 >/dev/null 2>&1 && echo libfuse2t64 || echo libfuse2)" &&
+                install -D -m 755 "$FILE" /opt/freecad/FreeCAD.AppImage &&
+                ln -sfn /opt/freecad/FreeCAD.AppImage /usr/local/bin/freecad &&
+                printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=FreeCAD' \
+                    'Exec=/usr/local/bin/freecad %F' 'Categories=Engineering;' \
+                    >/usr/share/applications/freecad.desktop
+        else
+            apt-get install -y "./$FILE"
+        fi
+    )
+    local rc=$?
+    rm -rf "$dir"
+    return "$rc"
+}
+
+# prints the path of the app's command-line tool, installing it if needed
+cli_path() { agent_path "$1-cli"; }
+
+install_cli() {
+    local app=$1 dir bin rc
+    app_asset "$app" cli || return 1
+    dir=$(mktemp -d -p /var/tmp) || return 1
+    ( cd "$dir" && fetch_checked && tar -xzf "$FILE" ) || { rm -rf "$dir"; return 1; }
+    bin=$(find "$dir" -type f -name "$app-cli" -print -quit)
+    chmod 755 "$dir"
+    [ -n "$bin" ] && chmod -R a+rX "$dir" &&
+        as_user mkdir -p "$user_home/.local/bin" &&
+        as_user install -m 755 "$bin" "$user_home/.local/bin/$app-cli"
+    rc=$?
+    rm -rf "$dir"
+    return "$rc"
+}
+
+# register_mcp APP "agents": pick safe flags from the tool's own help, then test it
+register_mcp() {
+    local app=$1 agents=$2 bin help work a flags=()
+    bin=$(cli_path "$app")
+    [ -n "$bin" ] || return 1
+    work=$user_home/craft
+    as_user mkdir -p "$work" || return 1
+    help=$(agent_run timeout 20 "$bin" mcp --help </dev/null 2>&1; agent_run timeout 20 "$bin" --help </dev/null 2>&1)
+    if [[ $help == *--automation-read-root* ]]; then
+        flags=(--automation-read-root "$work" --automation-write-root "$work")
+    elif [[ $help == *--allow-path* ]]; then
+        flags=(--headless --allow-path "$work")
+    elif [[ $help == *--headless* ]]; then
+        flags=(--headless)
+    fi
+    if ! printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"quick-config","version":"1"}}}' |
+        agent_run timeout 30 "$bin" mcp "${flags[@]}" 2>/dev/null | grep -qm1 '"result"'; then
+        echo "$app has no working MCP server, so it was not registered."
+        return 1
+    fi
+    [ "${#flags[@]}" -gt 0 ] || echo "Note: $app's server does not limit which files it can touch."
+    for a in $agents; do
+        case $a in
+            claude)
+                agent_run claude mcp remove --scope user "$app" >/dev/null 2>&1
+                agent_run claude mcp add --scope user "$app" -- "$bin" mcp "${flags[@]}" ;;
+            codex) agent_run codex mcp add "$app" -- "$bin" mcp "${flags[@]}" ;;
+            opencode) agent_run opencode mcp add "$app" --global -- "$bin" mcp "${flags[@]}" ;;
+        esac || return 1
+    done
+}
+
+# install_apps app...
+install_apps() {
+    local apps=("$@") what agents="" app desk=OFF total=0 mb
+    # preselect desktop apps only where a desktop is installed
+    if compgen -G '/usr/share/xsessions/*' >/dev/null || compgen -G '/usr/share/wayland-sessions/*' >/dev/null; then
+        desk=ON
+    fi
+    what=$(whiptail --title "Apps" --separate-output --checklist "What should be installed?" 14 70 3 \
+        desktop "Desktop apps (need a screen)" "$desk" \
+        agents "Tools that coding agents can drive (headless)" ON 3>&1 1>&2 2>&3) || return
+    [ -n "$what" ] || return
+    if [[ $what == *agents* ]]; then agents=$(pick_agents "Agent tools") || return; fi
+    need curl && need ca-certificates && need jq || return
+
+    [[ $what != *desktop* ]] || apt_refresh || return
+    clear
+    echo "Checking versions and download sizes..."
+    for app in "${apps[@]}"; do
+        if [[ $what == *desktop* ]]; then
+            app_asset "$app" desktop && mb=$(url_mb "$URL") && total=$((total + mb))
+        elif [ "$app" != freecad ] && [ -z "$(cli_path "$app")" ]; then
+            app_asset "$app" cli && mb=$(url_mb "$URL") && total=$((total + mb))
+        fi
+    done
+    yesno "${apps[*]}
+
+About $total MB to download. Continue?" || return
+
+    FAILED=()
+    clear
+    for app in "${apps[@]}"; do
+        echo
+        echo "=== $app"
+        if [[ $what == *desktop* ]]; then step install_desktop "$app"; fi
+        [ -n "$agents" ] || continue
+        if [ "$app" = freecad ]; then
+            echo "FreeCAD has no headless agent server here, so agents get no tool for it."
+            continue
+        fi
+        # a desktop package usually brings the tool with it
+        [ -n "$(cli_path "$app")" ] || step install_cli "$app"
+        [ -z "$(cli_path "$app")" ] || step register_mcp "$app" "$agents"
+    done
+    finish "Restart running agents. They read and save files in $user_home/craft."
+}
+
+apps_menu() {
+    local choice picked p name profile desc args apps
+    while true; do
+        choice=$(menu "Apps" "FreeCAD, SolidCraft and the ArtCraft suite" \
+            profiles "Install by profile (pick several)" \
+            pick "Pick individual apps") || return
+        args=() apps=()
+        if [ "$choice" = profiles ]; then
+            for ((p = 0; p < ${#PROFILES[@]}; p += 2)); do
+                args+=("${PROFILES[p]}" "${PROFILES[p + 1]}" OFF)
+            done
+        else
+            while IFS='|' read -r name profile desc; do args+=("$name" "$desc" OFF); done <<<"$APPS"
+        fi
+        picked=$(whiptail --title "Apps" --separate-output --checklist "Space selects, Enter continues." \
+            22 70 14 "${args[@]}" 3>&1 1>&2 2>&3) || continue
+        [ -n "$picked" ] || continue
+        if [ "$choice" = profiles ]; then
+            while IFS='|' read -r name profile desc; do
+                grep -qx "$profile" <<<"$picked" && apps+=("$name")
+            done <<<"$APPS"
+        else
+            mapfile -t apps <<<"$picked"
+        fi
+        install_apps "${apps[@]}"
+    done
+}
+
 # ---------- status ----------
 
 status_screen() {
@@ -994,6 +1223,7 @@ main() {
             github "Git and GitHub CLI" \
             agents "Claude Code, Codex, OpenCode, Herdr" \
             plugins "Ponytail, context-mode, Playwright" \
+            apps "Office, CAD, creative, multimedia" \
             quit "Exit") || break
         case $choice in
             status) status_screen ;;
@@ -1008,6 +1238,7 @@ main() {
             github) github_menu ;;
             agents) agents_menu ;;
             plugins) plugins_menu ;;
+            apps) apps_menu ;;
             quit) break ;;
         esac
     done
