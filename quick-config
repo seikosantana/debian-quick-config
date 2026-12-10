@@ -1,0 +1,978 @@
+#!/bin/bash
+# quick-config: interactive setup menu for Debian-based distros.
+set -u
+
+SUDOERS_DIR=/etc/sudoers.d
+SSHD_MAIN=/etc/ssh/sshd_config
+# sshd keeps the first value it reads, so 00- wins over other drop-ins
+SSHD_DROPIN=/etc/ssh/sshd_config.d/00-quick-config.conf
+APT_PERIODIC=/etc/apt/apt.conf.d/20auto-upgrades
+# the Ubuntu installer uses /swap.img; manage that one if it is there
+if [ -f /swap.img ]; then SWAPFILE=/swap.img; else SWAPFILE=/swapfile; fi
+FSTAB=/etc/fstab
+OS_RELEASE=/etc/os-release
+DOCKER_KEY=/etc/apt/keyrings/docker.asc
+DOCKER_SOURCE=/etc/apt/sources.list.d/docker.sources
+GH_URL=https://cli.github.com/packages
+GH_KEY=/etc/apt/keyrings/githubcli-archive-keyring.gpg
+GH_SOURCE=/etc/apt/sources.list.d/github-cli.list
+HERDR_INSTALLER=https://releases.herdr.dev/core/install.sh
+CLAUDE_INSTALLER=https://claude.ai/install.sh
+CODEX_INSTALLER=https://chatgpt.com/codex/install.sh
+OPENCODE_INSTALLER=https://opencode.ai/v2/install
+NODE_MIN=24.15.0 # context-mode needs at least this
+NODE_SETUP=https://deb.nodesource.com/setup_26.x
+MCP_PORT=8931
+MCP_URL=http://127.0.0.1:$MCP_PORT/mcp
+HOSTS=/etc/hosts
+
+user=
+user_home=
+
+# ---------- dialog helpers ----------
+
+# scroll only long text: a scrolling box takes the focus, so Enter would not close it
+msg() {
+    local opts=()
+    [ "$(wc -l <<<"$1")" -le 13 ] || opts=(--scrolltext)
+    whiptail --title "quick-config" "${opts[@]}" --msgbox -- "$1" 20 70
+}
+yesno() { whiptail --title "quick-config" --yesno -- "$1" 12 70; }
+ask()   { whiptail --title "quick-config" --inputbox -- "$1" 11 70 "${2-}" 3>&1 1>&2 2>&3; }
+
+# menu TITLE TEXT tag label [tag label...]; fails on Cancel/Esc
+# prefix the call with DEFAULT=tag to highlight the current setting
+menu() {
+    local title=$1 text=$2
+    shift 2
+    whiptail --title "$title" ${DEFAULT:+--default-item "$DEFAULT"} --menu -- "$text" 22 70 14 "$@" 3>&1 1>&2 2>&3
+}
+
+# run a command in the plain terminal so its output and prompts are visible
+run() {
+    clear
+    echo "+ $*"
+    "$@"
+    local rc=$?
+    [ "$rc" -eq 0 ] || echo "Command failed (exit $rc)."
+    read -rp "Press Enter to continue..." _
+    return "$rc"
+}
+
+installed() { [ "$(dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null)" = installed ]; }
+
+APT_FRESH=
+# refresh the package lists once per session, so installs get current versions
+apt_refresh() {
+    [ -n "$APT_FRESH" ] && return 0
+    run apt-get update && APT_FRESH=1
+}
+
+apt_install() {
+    apt_refresh || yesno "Could not refresh package lists. Install from the old lists?" || return 1
+    run apt-get install -y "$@"
+}
+
+need() { # need PACKAGE: install it after asking, if missing
+    installed "$1" && return 0
+    yesno "$1 is not installed. Install it now?" || return 1
+    apt_install "$1"
+}
+
+# ---------- sudo ----------
+
+# sudo skips files in sudoers.d whose names contain a dot
+sudoers_file() { echo "$SUDOERS_DIR/90-nopasswd-${user//./_}"; }
+
+sudo_enable() {
+    need sudo || return
+    local tmp
+    tmp=$(mktemp) || return
+    echo "$user ALL=(ALL:ALL) NOPASSWD: ALL" >"$tmp"
+    # a broken sudoers file locks you out of sudo, so validate before installing
+    if visudo -cf "$tmp" >/dev/null && install -m 0440 "$tmp" "$(sudoers_file)"; then
+        :
+    else
+        msg "Could not install the sudoers rule. Nothing changed."
+    fi
+    rm -f "$tmp"
+}
+
+sudo_menu() {
+    local state choice
+    while true; do
+        if [ -f "$(sudoers_file)" ]; then state=ON; else state=OFF; fi
+        choice=$(DEFAULT=${state,,} menu "Sudo" "Passwordless sudo for $user: $state" \
+            on "Enable (no password)" \
+            off "Disable (ask for password)") || return
+        case $choice in
+            on) sudo_enable ;;
+            off) rm -f "$(sudoers_file)" ;;
+        esac
+    done
+}
+
+# ---------- system ----------
+
+set_hostname() {
+    local new
+    new=$(ask "New hostname:" "$(hostname)") || return
+    if ! [[ $new =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$ ]]; then
+        msg "Invalid hostname. Use letters, digits and hyphens (max 63)."
+        return
+    fi
+    hostnamectl set-hostname "$new" || { msg "hostnamectl failed."; return; }
+    # keep the 127.0.1.1 line in step, or sudo complains it can't resolve the host
+    if grep -q '^127\.0\.1\.1[[:space:]]' "$HOSTS"; then
+        sed -i "s/^127\.0\.1\.1[[:space:]].*/127.0.1.1\t$new/" "$HOSTS"
+    else
+        printf '127.0.1.1\t%s\n' "$new" >>"$HOSTS"
+    fi
+    msg "Hostname set to $new."
+}
+
+set_timezone() {
+    local zones=() z choice now
+    while read -r z; do zones+=("$z" ""); done < <(timedatectl list-timezones)
+    [ "${#zones[@]}" -gt 0 ] || { msg "Could not list timezones."; return; }
+    now=$(timedatectl show -p Timezone --value)
+    choice=$(DEFAULT=$now menu "Timezone" "Current: $now" "${zones[@]}") || return
+    timedatectl set-timezone "$choice" || msg "Could not set the timezone."
+}
+
+set_locale() {
+    local new
+    new=$(ask "Locale to generate and use (e.g. en_US.UTF-8):" "${LANG:-en_US.UTF-8}") || return
+    if ! grep -q "^$(sed 's/\./\\./g' <<<"$new") " /usr/share/i18n/SUPPORTED 2>/dev/null; then
+        need locales || return
+        grep -q "^$(sed 's/\./\\./g' <<<"$new") " /usr/share/i18n/SUPPORTED 2>/dev/null ||
+            { msg "Unknown locale: $new"; return; }
+    fi
+    need locales || return
+    local line
+    line=$(grep -m1 "^$(sed 's/\./\\./g' <<<"$new") " /usr/share/i18n/SUPPORTED)
+    if grep -q "^# *$line" /etc/locale.gen 2>/dev/null; then
+        sed -i "s/^# *\($line\)/\1/" /etc/locale.gen
+    elif ! grep -qx "$line" /etc/locale.gen 2>/dev/null; then
+        echo "$line" >>/etc/locale.gen
+    fi
+    run locale-gen && update-locale "LANG=$new" && msg "Locale set to $new. Log in again to apply."
+}
+
+system_menu() {
+    local choice
+    while true; do
+        choice=$(menu "System" "Host: $(hostname)" \
+            hostname "Change hostname" \
+            timezone "Change timezone" \
+            locale "Change locale" \
+            update "apt update" \
+            upgrade "apt update + upgrade" \
+            autoremove "Remove unused packages") || return
+        case $choice in
+            hostname) set_hostname ;;
+            timezone) set_timezone ;;
+            locale) set_locale ;;
+            update) run apt-get update ;;
+            upgrade) run apt-get update && run apt-get upgrade ;;
+            autoremove) run apt-get autoremove ;;
+        esac
+    done
+}
+
+# ---------- packages ----------
+
+packages_menu() {
+    local list=(
+        curl "Transfer data from URLs"
+        wget "Download files"
+        git "Version control"
+        vim "Editor"
+        nano "Editor"
+        htop "Process viewer"
+        btop "Resource monitor"
+        tmux "Terminal multiplexer"
+        build-essential "Compiler and make"
+        unzip "Extract zip files"
+        jq "JSON processor"
+        rsync "File sync"
+        ncdu "Disk usage browser"
+        net-tools "ifconfig, netstat"
+        ca-certificates "TLS root certificates"
+    )
+    local args=() i state picked p new=()
+    for ((i = 0; i < ${#list[@]}; i += 2)); do
+        if installed "${list[i]}"; then state=ON; else state=OFF; fi
+        args+=("${list[i]}" "${list[i + 1]}" "$state")
+    done
+    picked=$(whiptail --title "Packages" --separate-output --checklist \
+        "Space selects, Enter installs. Unchecking does not remove." 20 70 11 \
+        "${args[@]}" 3>&1 1>&2 2>&3) || return
+    for p in $picked; do installed "$p" || new+=("$p"); done
+    [ "${#new[@]}" -gt 0 ] || { msg "Nothing new to install."; return; }
+    apt_install "${new[@]}"
+}
+
+# ---------- ssh ----------
+
+sshd_values() { sshd -T 2>/dev/null | awk -v k="${1,,}" '$1 == k { print $2 }'; }
+ssh_ports()   { sshd_values port | paste -sd' '; }
+
+ssh_ready() {
+    need openssh-server || return 1
+    mkdir -p /run/sshd # sshd -t needs it when the service is socket-activated
+    if ! grep -Eqi '^[[:space:]]*Include[[:space:]]+.*sshd_config\.d/' "$SSHD_MAIN"; then
+        msg "$SSHD_MAIN does not include sshd_config.d, so it is not edited."
+        return 1
+    fi
+}
+
+ssh_restart() {
+    systemctl daemon-reload
+    # newer Ubuntu listens through ssh.socket, which holds the port
+    if systemctl is-active --quiet ssh.socket; then systemctl restart ssh.socket; fi
+    systemctl try-restart ssh.service
+}
+
+# set_sshd KEY VALUE [KEY VALUE...]: apply, validate, roll back on failure
+set_sshd() {
+    local backup had=0 key value want ok=1 pairs=("$@")
+    backup=$(mktemp) || return 1
+    if [ -f "$SSHD_DROPIN" ]; then cp -p "$SSHD_DROPIN" "$backup"; had=1; fi
+    mkdir -p "$(dirname "$SSHD_DROPIN")"
+    touch "$SSHD_DROPIN"
+    chmod 0644 "$SSHD_DROPIN"
+    while [ $# -ge 2 ]; do
+        sed -i "/^$1 /Id" "$SSHD_DROPIN"
+        echo "$1 $2" >>"$SSHD_DROPIN"
+        shift 2
+    done
+    sshd -t || ok=0
+    set -- "${pairs[@]}"
+    while [ "$ok" = 1 ] && [ $# -ge 2 ]; do
+        key=$1 value=$2
+        shift 2
+        want=$value
+        # older sshd -T prints the old name for this value
+        [ "$want" = prohibit-password ] && want='(prohibit|without)-password'
+        sshd_values "$key" | grep -Eqx "$want" || ok=0
+    done
+    if [ "$ok" = 0 ]; then
+        if [ "$had" = 1 ]; then cp -p "$backup" "$SSHD_DROPIN"; else rm -f "$SSHD_DROPIN"; fi
+        rm -f "$backup"
+        msg "sshd rejected or overrode the change, so it was rolled back."
+        return 1
+    fi
+    rm -f "$backup"
+    ssh_restart || { msg "Config saved, but restarting SSH failed. Check: systemctl status ssh"; return 1; }
+}
+
+has_key() { ssh-keygen -l -f "$user_home/.ssh/authorized_keys" >/dev/null 2>&1; }
+
+add_key() {
+    local key tmp
+    key=$(ask "Paste a public key (ssh-ed25519 AAAA... comment):") || return
+    tmp=$(mktemp) || return
+    printf '%s\n' "$key" >"$tmp"
+    if [[ $key != *$'\n'* ]] && [[ $key =~ (ssh-|ecdsa-|sk-) ]] && ssh-keygen -l -f "$tmp" >/dev/null 2>&1; then
+        # write as the user so ownership is right
+        if printf '%s\n' "$key" | runuser -u "$user" -- sh -c '
+            umask 077
+            mkdir -p "$1/.ssh" && f="$1/.ssh/authorized_keys" && touch "$f" || exit 1
+            IFS= read -r k
+            grep -qxF -- "$k" "$f" && exit 0
+            [ -z "$(tail -c1 "$f")" ] || echo >>"$f"
+            printf "%s\n" "$k" >>"$f"' sh "$user_home"; then
+            msg "Key added for $user."
+        else
+            msg "Could not write authorized_keys."
+        fi
+    else
+        msg "That is not a valid public key."
+    fi
+    rm -f "$tmp"
+}
+
+password_login() {
+    local choice now
+    now=$(sshd_values passwordauthentication)
+    choice=$(DEFAULT=$now menu "Password login" "Currently: $now" \
+        yes "Allow passwords" \
+        no "Keys only") || return
+    if [ "$choice" = no ]; then
+        has_key || { msg "$user has no authorized key. Add one first, or you could be locked out."; return; }
+        yesno "Keep this session open and test a key login in a new one. Disable password login?" || return
+    fi
+    set_sshd PasswordAuthentication "$choice" KbdInteractiveAuthentication "$choice" &&
+        msg "Password login: $choice"
+}
+
+root_login() {
+    local choice now
+    now=$(sshd_values permitrootlogin)
+    # older sshd -T prints the old name for this value
+    [ "$now" = without-password ] && now=prohibit-password
+    choice=$(DEFAULT=$now menu "Root login" "Currently: $now" \
+        no "Never" \
+        prohibit-password "With a key only" \
+        yes "Allowed, including password") || return
+    set_sshd PermitRootLogin "$choice" && msg "Root login: $choice"
+}
+
+change_port() {
+    local port old
+    old=$(ssh_ports)
+    port=$(ask "New SSH port (current: $old):" "${old%% *}") || return
+    if ! [[ $port =~ ^[0-9]{1,5}$ ]] || ((10#$port < 1 || 10#$port > 65535)); then
+        msg "Invalid port."
+        return
+    fi
+    port=$((10#$port))
+    [[ " $old " == *" $port "* ]] && { msg "SSH already uses port $port."; return; }
+    [ -z "$(ss -Htln "sport = :$port")" ] || { msg "Port $port is already in use."; return; }
+    # open the firewall first so the new port is reachable
+    if ufw_active; then
+        ufw allow "$port/tcp" >/dev/null || { msg "Could not open port $port in ufw."; return; }
+    fi
+    set_sshd Port "$port" &&
+        msg "SSH ports now: $(ssh_ports)
+Test a new connection before closing this one."
+}
+
+ssh_menu() {
+    ssh_ready || return
+    local choice
+    while true; do
+        choice=$(menu "SSH" "Port: $(ssh_ports) | passwords: $(sshd_values passwordauthentication) | root: $(sshd_values permitrootlogin)" \
+            key "Add an authorized key for $user" \
+            password "Password login" \
+            root "Root login" \
+            port "Change port") || return
+        case $choice in
+            key) add_key ;;
+            password) password_login ;;
+            root) root_login ;;
+            port) change_port ;;
+        esac
+    done
+}
+
+# ---------- firewall ----------
+
+ufw_active() { command -v ufw >/dev/null && LC_ALL=C ufw status | grep -q '^Status: active'; }
+
+ufw_enable() {
+    local p
+    if command -v sshd >/dev/null; then
+        mkdir -p /run/sshd
+        local ports
+        ports=$(ssh_ports)
+        [ -n "$ports" ] || { msg "Could not read the SSH port, so the firewall was not enabled."; return; }
+        for p in $ports; do
+            ufw allow "$p/tcp" >/dev/null || { msg "Could not allow SSH port $p. Not enabling."; return; }
+        done
+        msg "SSH port(s) $ports allowed."
+    fi
+    run ufw enable
+}
+
+firewall_menu() {
+    need ufw || return
+    local choice state rule
+    while true; do
+        if ufw_active; then state=ON; else state=OFF; fi
+        choice=$(DEFAULT=${state,,} menu "Firewall" "ufw: $state" \
+            on "Enable (SSH stays allowed)" \
+            off "Disable" \
+            allow "Allow a port" \
+            delete "Remove an allow rule" \
+            status "Show rules") || return
+        case $choice in
+            on) ufw_enable ;;
+            off) run ufw disable ;;
+            allow)
+                rule=$(ask "Port or port/protocol (e.g. 80/tcp):") || continue
+                [[ $rule =~ ^[0-9]{1,5}(/(tcp|udp))?$ ]] || { msg "Invalid rule."; continue; }
+                run ufw allow "$rule" ;;
+            delete)
+                rule=$(ask "Allow rule to remove (e.g. 80/tcp):") || continue
+                [[ $rule =~ ^[0-9]{1,5}(/(tcp|udp))?$ ]] || { msg "Invalid rule."; continue; }
+                run ufw delete allow "$rule" ;;
+            status)
+                if [ "$state" = ON ]; then msg "$(ufw status)"; else msg "$(ufw show added)"; fi ;;
+        esac
+    done
+}
+
+# ---------- unattended upgrades ----------
+
+auto_state() {
+    local v
+    v=$(apt-config dump APT::Periodic::Unattended-Upgrade 2>/dev/null | cut -d'"' -f2)
+    if installed unattended-upgrades && [ "${v:-0}" != 0 ]; then echo ON; else echo OFF; fi
+}
+
+set_periodic() { # set_periodic 0|1
+    printf 'APT::Periodic::Update-Package-Lists "%s";\nAPT::Periodic::Unattended-Upgrade "%s";\n' "$1" "$1" >"$APT_PERIODIC"
+}
+
+auto_menu() {
+    local choice state
+    while true; do
+        state=$(auto_state)
+        choice=$(DEFAULT=${state,,} menu "Automatic updates" "Unattended security upgrades: $state" \
+            on "Enable" \
+            off "Disable") || return
+        case $choice in
+            on) need unattended-upgrades && set_periodic 1 ;;
+            off) set_periodic 0 ;;
+        esac
+    done
+}
+
+# ---------- swap ----------
+
+swap_active() { swapon --show=NAME --noheadings | grep -qxF "$SWAPFILE"; }
+
+swap_create() {
+    local gb free_mb have_mb=0 new="$SWAPFILE.new"
+    gb=$(ask "Swapfile size in GB:" 2) || return
+    [[ $gb =~ ^[1-9][0-9]{0,2}$ ]] || { msg "Enter a whole number of GB (1-999)."; return; }
+    if [ "$(stat -f -c %T "$(dirname "$SWAPFILE")")" = btrfs ]; then
+        msg "btrfs needs a special swapfile setup, which this tool does not do."
+        return
+    fi
+    free_mb=$(df --output=avail -BM "$(dirname "$SWAPFILE")" | tail -1 | tr -dc 0-9)
+    [ -f "$SWAPFILE" ] && have_mb=$(($(stat -c %s "$SWAPFILE") / 1048576))
+    # the new file is built next to the old one, so both must fit for a moment
+    if ((gb * 1024 + 1024 > free_mb)); then
+        msg "Not enough space: ${free_mb} MB free, need ${gb} GB plus 1 GB spare.
+(Existing swapfile: ${have_mb} MB. Remove it first to reuse that space.)"
+        return
+    fi
+    clear
+    echo "Creating ${gb} GB swapfile..."
+    rm -f "$new"
+    if ! { (umask 077; fallocate -l "${gb}G" "$new") && mkswap "$new" >/dev/null; }; then
+        rm -f "$new"
+        msg "Could not create the swapfile."
+        return
+    fi
+    if swap_active && ! swapoff "$SWAPFILE"; then
+        rm -f "$new"
+        msg "Could not turn off the old swapfile (not enough free RAM?). Nothing changed."
+        return
+    fi
+    mv "$new" "$SWAPFILE" && chmod 600 "$SWAPFILE" && swapon "$SWAPFILE" ||
+        { msg "Could not activate the swapfile."; return; }
+    grep -Eq "^$SWAPFILE[[:space:]]" "$FSTAB" || {
+        [ -z "$(tail -c1 "$FSTAB")" ] || echo >>"$FSTAB"
+        echo "$SWAPFILE none swap sw 0 0" >>"$FSTAB"
+    }
+    msg "Swapfile of ${gb} GB is active."
+}
+
+swap_remove() {
+    [ -f "$SWAPFILE" ] || { msg "There is no $SWAPFILE."; return; }
+    yesno "Turn off and delete $SWAPFILE?" || return
+    if swap_active && ! swapoff "$SWAPFILE"; then
+        msg "Could not turn it off (not enough free RAM?). Nothing changed."
+        return
+    fi
+    sed -i "\\|^$SWAPFILE[[:space:]]|d" "$FSTAB"
+    rm -f "$SWAPFILE"
+}
+
+swap_menu() {
+    local choice now
+    while true; do
+        now=$(swapon --show=NAME,SIZE --noheadings)
+        choice=$(menu "Swap" "Active swap:
+${now:-none}
+This menu manages $SWAPFILE only." \
+            create "Create or resize $SWAPFILE" \
+            remove "Remove $SWAPFILE") || return
+        case $choice in
+            create) swap_create ;;
+            remove) swap_remove ;;
+        esac
+    done
+}
+
+# ---------- docker ----------
+
+# prints "distro codename" for Docker's apt repo; derivatives use their base
+docker_target() {
+    (
+        . "$OS_RELEASE"
+        case $ID in
+            ubuntu) echo "ubuntu ${UBUNTU_CODENAME:-${VERSION_CODENAME:-}}" ;;
+            debian) echo "debian ${VERSION_CODENAME:-}" ;;
+            *) case " ${ID_LIKE:-} " in
+                *" ubuntu "*) echo "ubuntu ${UBUNTU_CODENAME:-}" ;;
+                *" debian "*) echo "debian ${DEBIAN_CODENAME:-}" ;;
+            esac ;;
+        esac
+    )
+}
+
+docker_install() {
+    local distro="" code="" url p old=()
+    installed docker-ce && { msg "Docker is already installed."; return; }
+    read -r distro code < <(docker_target)
+    [ -n "$code" ] || { msg "Cannot tell which Docker repository fits this distro."; return; }
+    url=https://download.docker.com/linux/$distro
+    for p in docker.io docker-compose docker-compose-v2 docker-doc podman-docker containerd runc; do
+        installed "$p" && old+=("$p")
+    done
+    if [ "${#old[@]}" -gt 0 ]; then
+        yesno "These conflict with Docker's packages and will be removed: ${old[*]}. Continue?" || return
+    fi
+    need curl && need ca-certificates || return
+    curl -fsSI "$url/dists/$code/Release" >/dev/null ||
+        { msg "Docker has no repository for $distro $code (or it is unreachable)."; return; }
+    install -m 0755 -d "$(dirname "$DOCKER_KEY")"
+    curl -fsSL "$url/gpg" -o "$DOCKER_KEY" || { msg "Could not download Docker's key."; return; }
+    chmod a+r "$DOCKER_KEY"
+    printf 'Types: deb\nURIs: %s\nSuites: %s\nComponents: stable\nArchitectures: %s\nSigned-By: %s\n' \
+        "$url" "$code" "$(dpkg --print-architecture)" "$DOCKER_KEY" >"$DOCKER_SOURCE"
+    if ! run apt-get update; then
+        rm -f "$DOCKER_SOURCE"
+        return
+    fi
+    if [ "${#old[@]}" -gt 0 ]; then run apt-get remove -y "${old[@]}" || return; fi
+    run apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin &&
+        msg "Docker installed."
+}
+
+in_docker_group() { id -nG "$user" | tr ' ' '\n' | grep -qx docker; }
+
+docker_menu() {
+    local choice have group
+    while true; do
+        if installed docker-ce; then have=installed; else have="not installed"; fi
+        if in_docker_group; then group=yes; else group=no; fi
+        choice=$(DEFAULT=$([ "$group" = yes ] && echo add) menu "Docker" "Docker: $have | $user in docker group: $group" \
+            install "Install from Docker's repository" \
+            add "Let $user run docker without sudo" \
+            remove "Take $user out of the docker group") || return
+        case $choice in
+            install) docker_install ;;
+            add)
+                getent group docker >/dev/null || { msg "Install Docker first."; continue; }
+                yesno "The docker group gives $user full root access without a password. Add?" || continue
+                usermod -aG docker "$user" && msg "Added. Log out and back in to apply." ;;
+            remove)
+                in_docker_group || continue
+                gpasswd -d "$user" docker >/dev/null && msg "Removed. Log out and back in to apply." ;;
+        esac
+    done
+}
+
+# ---------- git and GitHub ----------
+
+# run a command as the target user, from their home
+as_user() { (cd "$user_home" && runuser -u "$user" -- env HOME="$user_home" "$@"); }
+
+gh_install() {
+    need curl && need ca-certificates || return
+    local tmp
+    tmp=$(mktemp) || return
+    if ! curl -fsSL "$GH_URL/githubcli-archive-keyring.gpg" -o "$tmp"; then
+        rm -f "$tmp"
+        msg "Could not download GitHub's signing key."
+        return
+    fi
+    install -m 0755 -d "$(dirname "$GH_KEY")"
+    install -m 0644 "$tmp" "$GH_KEY"
+    rm -f "$tmp"
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=$GH_KEY] $GH_URL stable main" >"$GH_SOURCE"
+    if ! run apt-get update; then
+        rm -f "$GH_SOURCE"
+        return
+    fi
+    # also upgrades an older gh that came from the distro
+    run apt-get install -y gh && msg "GitHub CLI installed."
+}
+
+git_identity() {
+    need git || return
+    local name email
+    name=$(ask "Name for git commits:" "$(as_user git config --global user.name)") || return
+    email=$(ask "Email for git commits:" "$(as_user git config --global user.email)") || return
+    [ -n "$name" ] && [ -n "$email" ] || { msg "Both name and email are needed."; return; }
+    as_user git config --global user.name "$name" &&
+        as_user git config --global user.email "$email" &&
+        msg "Git identity set for $user."
+}
+
+gh_login() {
+    command -v gh >/dev/null || { msg "Install the GitHub CLI first."; return; }
+    need git || return
+    yesno "Anything running as $user, coding agents included, can use this login. Continue?" || return
+    run as_user sh -c 'gh auth login --hostname github.com --git-protocol https --web && gh auth setup-git'
+}
+
+github_menu() {
+    local choice g h
+    while true; do
+        g=$(git --version 2>/dev/null | awk '{print $3}')
+        h=$(gh --version 2>/dev/null | awk 'NR == 1 {print $3}')
+        choice=$(menu "Git and GitHub" "git: ${g:-not installed} | gh: ${h:-not installed}" \
+            git "Install or update git" \
+            gh "Install or update GitHub CLI (official repo)" \
+            identity "Set git name and email for $user" \
+            login "Log $user in to GitHub") || return
+        case $choice in
+            git) apt_install git ;;
+            gh) gh_install ;;
+            identity) git_identity ;;
+            login) gh_login ;;
+        esac
+    done
+}
+
+# ---------- agent installers ----------
+
+# user_install URL SHELL [VAR=value...]: run a vendor's install script as the user
+user_install() {
+    local url=$1 interp=$2 tmp shell
+    shift 2
+    yesno "Download and run $url as $user? It installs into $user_home." || return
+    need curl && need ca-certificates || return
+    tmp=$(mktemp) || return
+    # download fully before running, so a cut connection can't run half a script
+    if curl -fsSL "$url" -o "$tmp"; then
+        chmod 0644 "$tmp"
+        # installers pick which shell profile to edit from SHELL
+        shell=$(getent passwd "$user" | cut -d: -f7)
+        run as_user env USER="$user" LOGNAME="$user" SHELL="${shell:-/bin/bash}" "$@" "$interp" "$tmp"
+    else
+        msg "Could not download $url"
+    fi
+    rm -f "$tmp"
+}
+
+has_bin() { if [ -x "$user_home/$1" ]; then echo installed; else echo "not installed"; fi; }
+
+agents_menu() {
+    local choice
+    while true; do
+        choice=$(menu "Coding agents" "Installed for $user. Run again to update." \
+            claude "Claude Code: $(has_bin .local/bin/claude)" \
+            codex "Codex CLI: $(has_bin .local/bin/codex)" \
+            opencode "OpenCode: $(has_bin .opencode/bin/opencode)" \
+            herdr "Herdr Core (hc): $(has_bin .local/bin/herdr-core)") || return
+        case $choice in
+            claude) need git; user_install "$CLAUDE_INSTALLER" bash ;;
+            # non-interactive stops it from launching Codex inside this menu
+            codex) user_install "$CODEX_INSTALLER" sh CODEX_NON_INTERACTIVE=1 ;;
+            opencode) user_install "$OPENCODE_INSTALLER" bash ;;
+            herdr) user_install "$HERDR_INSTALLER" sh ;;
+        esac
+    done
+}
+
+# ---------- plugins and shared browser ----------
+
+# like as_user, with the folders the agents install into on PATH
+agent_run() { as_user env PATH="$user_home/.local/bin:$user_home/.opencode/bin:$PATH" "$@"; }
+agent_path() { agent_run sh -c 'command -v "$1"' sh "$1" 2>/dev/null; }
+
+FAILED=()
+step() {
+    echo
+    echo "+ $*"
+    "$@" || FAILED+=("$*")
+}
+
+finish() { # finish NOTE: report failed steps, then pause
+    echo
+    if [ "${#FAILED[@]}" -eq 0 ]; then
+        echo "Done. $1"
+    else
+        echo "These steps failed:"
+        printf '  %s\n' "${FAILED[@]}"
+    fi
+    read -rp "Press Enter to continue..." _
+}
+
+# prints the chosen agents, one per line; only installed ones are offered
+pick_agents() {
+    local a args=() picked
+    for a in claude codex opencode; do
+        [ -n "$(agent_path "$a")" ] && args+=("$a" "" OFF)
+    done
+    if [ "${#args[@]}" -eq 0 ]; then
+        msg "No coding agent found for $user. Install one from the agents menu first." >&2
+        return 1
+    fi
+    picked=$(whiptail --title "$1" --separate-output --checklist \
+        "Install for which agents? (Space selects)" 15 60 5 "${args[@]}" 3>&1 1>&2 2>&3) || return 1
+    [ -n "$picked" ] || { msg "No agent selected." >&2; return 1; }
+    echo "$picked"
+}
+
+node_ok() {
+    local v
+    v=$(node -v 2>/dev/null) && command -v npm >/dev/null && dpkg --compare-versions "${v#v}" ge "$NODE_MIN"
+}
+
+node_ready() {
+    node_ok && return 0
+    yesno "Node.js $NODE_MIN or newer is needed. Install Node.js 26 from NodeSource's repository?" || return 1
+    need curl && need ca-certificates && need gnupg || return 1
+    local tmp
+    tmp=$(mktemp) || return 1
+    if ! curl -fsSL "$NODE_SETUP" -o "$tmp"; then
+        rm -f "$tmp"
+        msg "Could not download the NodeSource setup script."
+        return 1
+    fi
+    # no -y: apt lists any distro packages it would replace, so you can say no
+    run bash "$tmp" && run apt-get install nodejs
+    rm -f "$tmp"
+    hash -r
+    node_ok || { msg "A suitable Node.js is still not available."; return 1; }
+}
+
+# global npm installs must not need root
+npm_user_prefix() {
+    local prefix
+    prefix=$(agent_run npm prefix -g) || return 1
+    agent_run test -w "$prefix/lib" || agent_run npm config set prefix "$user_home/.local"
+}
+
+install_ponytail() {
+    local agents a
+    agents=$(pick_agents Ponytail) || return
+    need git && node_ready || return
+    FAILED=()
+    clear
+    for a in $agents; do
+        case $a in
+            claude)
+                step agent_run claude plugin marketplace add DietrichGebert/ponytail
+                step agent_run claude plugin install ponytail@ponytail ;;
+            codex)
+                step agent_run codex plugin marketplace add DietrichGebert/ponytail
+                step agent_run codex plugin add ponytail@ponytail ;;
+            opencode)
+                step agent_run opencode plugin add @dietrichgebert/ponytail ;;
+        esac
+    done
+    finish "In Codex, open /hooks and trust ponytail's two hooks."
+}
+
+install_context_mode() {
+    local agents a
+    agents=$(pick_agents context-mode) || return
+    need git && node_ready || return
+    FAILED=()
+    clear
+    for a in $agents; do
+        case $a in
+            claude)
+                step agent_run claude plugin marketplace add mksglu/context-mode
+                step agent_run claude plugin install context-mode@context-mode ;;
+            codex)
+                step agent_run codex plugin marketplace add mksglu/context-mode
+                step agent_run codex plugin add context-mode@context-mode
+                step npm_user_prefix
+                step agent_run npm install -g context-mode
+                # shows its plan and asks before changing Codex's config
+                step agent_run context-mode setup --agents codex ;;
+            opencode)
+                step agent_run opencode plugin add context-mode ;;
+        esac
+    done
+    finish "Restart the agent, then run /ctx-doctor in it."
+}
+
+# systemctl for the user's own service manager
+user_systemctl() {
+    as_user env XDG_RUNTIME_DIR="/run/user/$(id -u "$user")" systemctl --user "$@"
+}
+
+port_listening() { [ -n "$(ss -Htln "sport = :$MCP_PORT")" ]; }
+mcp_state() { if user_systemctl is-active --quiet playwright-mcp 2>/dev/null; then echo running; else echo off; fi; }
+
+# one HTTP server for every agent; --isolated gives each client its own browser context
+playwright_server() {
+    node_ready || return 1
+    if [ "$(mcp_state)" = off ] && port_listening; then
+        msg "Port $MCP_PORT is already used by something else."
+        return 1
+    fi
+    clear
+    FAILED=()
+    step npm_user_prefix
+    step agent_run npm install -g @playwright/mcp@latest
+    [ "${#FAILED[@]}" -eq 0 ] || { finish ""; return 1; }
+
+    local prefix pkg version bin unit_dir tries
+    prefix=$(agent_run npm prefix -g)
+    bin=$prefix/bin/playwright-mcp
+    pkg=$(find "$prefix/lib/node_modules" -path '*/node_modules/playwright/package.json' -print -quit)
+    version=$(sed -n 's/^ *"version": *"\([0-9A-Za-z.-]*\)".*/\1/p' "$pkg" | head -1)
+    [ -n "$version" ] || { msg "Could not find the Playwright version."; return 1; }
+
+    # system libraries need root; the browser itself belongs to the user
+    step npx -y "playwright@$version" install-deps chromium
+    step agent_run "$bin" install-browser chromium
+
+    unit_dir=$user_home/.config/systemd/user
+    step as_user mkdir -p "$unit_dir"
+    printf '%s\n' \
+        '[Unit]' \
+        'Description=Shared Playwright MCP server' \
+        '' \
+        '[Service]' \
+        "ExecStart=$bin --headless --isolated --browser chromium --host 127.0.0.1 --port $MCP_PORT --output-dir %h/.cache/playwright-mcp" \
+        'Restart=on-failure' \
+        '' \
+        '[Install]' \
+        'WantedBy=default.target' |
+        as_user tee "$unit_dir/playwright-mcp.service" >/dev/null || FAILED+=("write the service file")
+
+    # linger keeps the service running when the user is logged out, and starts it at boot
+    step loginctl enable-linger "$user"
+    step systemctl start "user@$(id -u "$user").service"
+    step user_systemctl daemon-reload
+    step user_systemctl enable playwright-mcp
+    step user_systemctl restart playwright-mcp
+    for ((tries = 0; tries < 20; tries++)); do
+        port_listening && break
+        sleep 0.5
+    done
+    port_listening || FAILED+=("server did not start: journalctl --user -u playwright-mcp")
+    [ "${#FAILED[@]}" -eq 0 ] || { finish ""; return 1; }
+}
+
+install_playwright() {
+    local agents a
+    agents=$(pick_agents "Playwright MCP") || return
+    playwright_server || return
+    for a in $agents; do
+        case $a in
+            claude)
+                # add fails if the entry exists, so drop any old one first
+                agent_run claude mcp remove --scope user playwright >/dev/null 2>&1
+                step agent_run claude mcp add --transport http --scope user playwright "$MCP_URL" ;;
+            codex)
+                step agent_run codex mcp add playwright --url "$MCP_URL" ;;
+            opencode)
+                step agent_run opencode mcp add playwright --global --url "$MCP_URL" ;;
+        esac
+    done
+    finish "Restart running agents to pick up the shared browser at $MCP_URL."
+}
+
+stop_playwright() {
+    yesno "Stop the shared browser server and keep it from starting at boot?" || return
+    run user_systemctl disable --now playwright-mcp
+}
+
+plugins_menu() {
+    local choice
+    while true; do
+        choice=$(menu "Plugins and MCP" "Shared Playwright server: $(mcp_state)" \
+            ponytail "Ponytail plugin" \
+            context-mode "context-mode plugin" \
+            playwright "Playwright MCP, shared by all agents" \
+            stop "Stop the shared Playwright server") || return
+        case $choice in
+            ponytail) install_ponytail ;;
+            context-mode) install_context_mode ;;
+            playwright) install_playwright ;;
+            stop) stop_playwright ;;
+        esac
+    done
+}
+
+# ---------- status ----------
+
+status_screen() {
+    local nopw=OFF fw="not installed" ssh="not installed" swap
+    [ -f "$(sudoers_file)" ] && nopw=ON
+    if command -v ufw >/dev/null; then
+        if ufw_active; then fw=ON; else fw=OFF; fi
+    fi
+    if command -v sshd >/dev/null; then
+        mkdir -p /run/sshd
+        ssh="port $(ssh_ports), passwords $(sshd_values passwordauthentication), root $(sshd_values permitrootlogin)"
+    fi
+    swap=$(swapon --show=NAME,SIZE --noheadings)
+    local agents="" pair
+    for pair in claude:.local/bin/claude codex:.local/bin/codex opencode:.opencode/bin/opencode herdr:.local/bin/herdr-core; do
+        [ -x "$user_home/${pair#*:}" ] && agents+="${agents:+, }${pair%%:*}"
+    done
+    msg "System:            $(. /etc/os-release && echo "$PRETTY_NAME")
+Hostname:          $(hostname)
+Timezone:          $(timedatectl show -p Timezone --value 2>/dev/null)
+User:              $user
+Passwordless sudo: $nopw
+SSH:               $ssh
+Firewall (ufw):    $fw
+Docker:            $(installed docker-ce && echo installed || echo "not installed")
+Agents:            ${agents:-none}
+Auto upgrades:     $(auto_state)
+Swap:              ${swap:-none}"
+}
+
+# ---------- main ----------
+
+main() {
+    command -v apt-get >/dev/null || { echo "quick-config needs a Debian-based system." >&2; exit 1; }
+    if [ "$(id -u)" -ne 0 ]; then
+        command -v sudo >/dev/null || { echo "sudo is not installed. Run this as root (su -)." >&2; exit 1; }
+        exec sudo "$0" "$@"
+    fi
+    command -v whiptail >/dev/null || apt-get install -y whiptail || exit 1
+
+    user=${SUDO_USER:-}
+    if [ -z "$user" ] || [ "$user" = root ]; then
+        user=$(ask "Which user should be configured?") || exit 0
+    fi
+    if [ "$user" = root ] || ! [[ $user =~ ^[a-z_][a-z0-9_.-]*\$?$ ]] || ! id "$user" >/dev/null 2>&1; then
+        echo "Need an existing non-root user, got: $user" >&2
+        exit 1
+    fi
+    user_home=$(getent passwd "$user" | cut -d: -f6)
+
+    local choice
+    while true; do
+        choice=$(menu "quick-config" "Configuring $(hostname) for $user" \
+            status "Show current setup" \
+            sudo "Passwordless sudo" \
+            system "Hostname, timezone, locale, apt" \
+            packages "Install common tools" \
+            ssh "SSH server" \
+            firewall "Firewall (ufw)" \
+            updates "Automatic security updates" \
+            swap "Swapfile" \
+            docker "Docker Engine and Compose" \
+            github "Git and GitHub CLI" \
+            agents "Claude Code, Codex, OpenCode, Herdr" \
+            plugins "Ponytail, context-mode, Playwright" \
+            quit "Exit") || break
+        case $choice in
+            status) status_screen ;;
+            sudo) sudo_menu ;;
+            system) system_menu ;;
+            packages) packages_menu ;;
+            ssh) ssh_menu ;;
+            firewall) firewall_menu ;;
+            updates) auto_menu ;;
+            swap) swap_menu ;;
+            docker) docker_menu ;;
+            github) github_menu ;;
+            agents) agents_menu ;;
+            plugins) plugins_menu ;;
+            quit) break ;;
+        esac
+    done
+    clear
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi
