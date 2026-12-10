@@ -613,6 +613,43 @@ gh_login() {
     run as_user sh -c 'gh auth login --hostname github.com --git-protocol https --web && gh auth setup-git'
 }
 
+claude_attribution_state() {
+    # off only when both the commit and PR lines are blanked
+    if jq -e '.attribution.commit == "" and .attribution.pr == ""' "$user_home/.claude/settings.json" >/dev/null 2>&1; then
+        echo off
+    else
+        echo on
+    fi
+}
+
+set_claude_attribution() { # set_claude_attribution on|off
+    local filter='del(.attribution)'
+    [ "$1" = off ] && filter='.attribution = {commit: "", pr: "", sessionUrl: false}'
+    # runs as the user; an unreadable or invalid file is left untouched
+    as_user sh -c '
+        f=$HOME/.claude/settings.json
+        mkdir -p "$HOME/.claude" && { [ -s "$f" ] || echo "{}" >"$f"; } || exit 1
+        t=$(mktemp) || exit 1
+        jq "$1" "$f" >"$t" && cat "$t" >"$f"
+        rc=$?
+        rm -f "$t"
+        exit $rc' sh "$filter"
+}
+
+attribution_menu() {
+    need jq || return
+    local choice now
+    while true; do
+        now=$(claude_attribution_state)
+        choice=$(DEFAULT=$now menu "Agent attribution" "Claude Code co-author lines: $now
+Codex has no local setting. It follows your ChatGPT account:
+turn commit attribution off in Codex settings on chatgpt.com." \
+            off "Commit as you only" \
+            on "Claude Code adds its co-author and PR lines") || return
+        set_claude_attribution "$choice" || msg "Could not edit $user_home/.claude/settings.json. Is it valid JSON?"
+    done
+}
+
 github_menu() {
     local choice g h
     while true; do
@@ -622,11 +659,13 @@ github_menu() {
             git "Install or update git" \
             gh "Install or update GitHub CLI (official repo)" \
             identity "Set git name and email for $user" \
+            attribution "Co-author lines from coding agents" \
             login "Log $user in to GitHub") || return
         case $choice in
             git) apt_install git ;;
             gh) gh_install ;;
             identity) git_identity ;;
+            attribution) attribution_menu ;;
             login) gh_login ;;
         esac
     done

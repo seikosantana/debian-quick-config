@@ -36,7 +36,7 @@ If you run it as root, it asks which user to configure.
 | updates | Unattended security upgrades |
 | swap | Create, resize or remove a swapfile |
 | docker | Docker Engine and Compose from Docker's repository, docker group |
-| github | git, GitHub CLI, git identity, GitHub login |
+| github | git, GitHub CLI, git identity, GitHub login, agent co-author lines |
 | agents | Claude Code, Codex, OpenCode, Herdr |
 | plugins | Ponytail, context-mode, and one Playwright MCP server shared by the agents |
 
