@@ -25,6 +25,7 @@ NODE_SETUP=https://deb.nodesource.com/setup_26.x
 MCP_PORT=8931
 MCP_URL=http://127.0.0.1:$MCP_PORT/mcp
 HOSTS=/etc/hosts
+WG_DIR=/etc/wireguard
 
 user=
 user_home=
@@ -1054,21 +1055,20 @@ install_cli() {
 
 # register_mcp APP "agents": pick safe flags from the tool's own help, then test it
 register_mcp() {
-    local app=$1 agents=$2 bin help work a flags=()
+    local app=$1 agents=$2 bin help a flags=()
     bin=$(cli_path "$app")
     [ -n "$bin" ] || return 1
-    work=$user_home/craft
-    as_user mkdir -p "$work" || return 1
     help=$(agent_run timeout 20 "$bin" mcp --help </dev/null 2>&1; agent_run timeout 20 "$bin" --help </dev/null 2>&1)
+    # "." is the folder the agent starts the server in, so the workspace sets the limit
     if [[ $help == *--automation-read-root* ]]; then
-        flags=(--automation-read-root "$work" --automation-write-root "$work")
+        flags=(--automation-read-root . --automation-write-root .)
     elif [[ $help == *--allow-path* ]]; then
-        flags=(--headless --allow-path "$work")
+        flags=(--headless --allow-path .)
     elif [[ $help == *--headless* ]]; then
         flags=(--headless)
     fi
     if ! printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"quick-config","version":"1"}}}' |
-        agent_run timeout 30 "$bin" mcp "${flags[@]}" 2>/dev/null | grep -qm1 '"result"'; then
+        (cd "$user_home" && agent_run timeout 30 "$bin" mcp "${flags[@]}" 2>/dev/null) | grep -qm1 '"result"'; then
         echo "$app has no working MCP server, so it was not registered."
         return 1
     fi
@@ -1127,7 +1127,7 @@ About $total MB to download. Continue?" || return
         [ -n "$(cli_path "$app")" ] || step install_cli "$app"
         [ -z "$(cli_path "$app")" ] || step register_mcp "$app" "$agents"
     done
-    finish "Restart running agents. They read and save files in $user_home/craft."
+    finish "Restart running agents. The app tools read and save files in the folder each agent starts in."
 }
 
 apps_menu() {
@@ -1156,6 +1156,60 @@ apps_menu() {
         fi
         install_apps "${apps[@]}"
     done
+}
+
+# ---------- wireguard ----------
+
+# wg_add: save a pasted config as $WG_DIR/NAME.conf, then optionally start it
+wg_add() {
+    local name file tmp hooks warn=""
+    need wireguard-tools || return
+    name=$(ask "Tunnel name (max 15 characters):" wg0) || return
+    [[ $name =~ ^[a-zA-Z0-9][a-zA-Z0-9_=+.-]{0,14}$ ]] || { msg "Invalid tunnel name."; return; }
+    file=$WG_DIR/$name.conf
+    if ip link show "$name" >/dev/null 2>&1; then
+        msg "$name is already up. Stop it first (sudo systemctl stop wg-quick@$name) or use another name."
+        return
+    fi
+    [ ! -e "$file" ] || yesno "$file exists. Replace it?" || return
+
+    tmp=$(mktemp) || return # mode 600: the config holds a private key
+    clear
+    echo "Paste the whole config, press Enter, then Ctrl-D."
+    cat >"$tmp"
+    clear # keep the key off the screen
+    sed -i 's/\r$//' "$tmp"
+    if ! grep -qiE '^[[:space:]]*\[Interface\]' "$tmp" || ! grep -qiE '^[[:space:]]*PrivateKey[[:space:]]*=' "$tmp"; then
+        rm -f "$tmp"
+        msg "Not a WireGuard config: it needs [Interface] and PrivateKey. Nothing saved."
+        return
+    fi
+    # wg-quick runs these lines as root
+    hooks=$(grep -iE '^[[:space:]]*(Pre|Post)(Up|Down)[[:space:]]*=' "$tmp")
+    if [ -n "$hooks" ]; then
+        msg "This config runs these commands as root:
+
+$hooks"
+        yesno "Save it only if you trust them. Save?" || { rm -f "$tmp"; return; }
+    fi
+    if { [ -d "$WG_DIR" ] || install -d -m 700 "$WG_DIR"; } && install -m 600 "$tmp" "$file"; then
+        rm -f "$tmp"
+    else
+        rm -f "$tmp"
+        msg "Could not save $file."
+        return
+    fi
+
+    if grep -qiE '^[[:space:]]*DNS[[:space:]]*=' "$file" && ! command -v resolvconf >/dev/null; then
+        need openresolv || msg "Without resolvconf, a config with a DNS line will not start."
+    fi
+    grep -qiE '^[[:space:]]*AllowedIPs[[:space:]]*=.*/0[[:space:]]*(,|#|$)' "$file" &&
+        warn="
+It routes ALL traffic through the VPN, which can cut off an SSH session."
+    yesno "Saved $file.
+Start it now and at every boot?$warn" || return
+    # don't leave a tunnel that failed to start enabled for the next boot
+    run systemctl enable --now "wg-quick@$name" || systemctl disable "wg-quick@$name"
 }
 
 # ---------- status ----------
@@ -1217,6 +1271,7 @@ main() {
             packages "Install common tools" \
             ssh "SSH server" \
             firewall "Firewall (ufw)" \
+            wireguard "Add a WireGuard VPN config" \
             updates "Automatic security updates" \
             swap "Swapfile" \
             docker "Docker Engine and Compose" \
@@ -1232,6 +1287,7 @@ main() {
             packages) packages_menu ;;
             ssh) ssh_menu ;;
             firewall) firewall_menu ;;
+            wireguard) wg_add ;;
             updates) auto_menu ;;
             swap) swap_menu ;;
             docker) docker_menu ;;

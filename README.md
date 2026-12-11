@@ -33,6 +33,7 @@ If you run it as root, it asks which user to configure.
 | packages | Common tools, including git, htop, btop, tmux and build-essential |
 | ssh | Authorized keys, password login, root login, port |
 | firewall | ufw on or off, allow and remove ports |
+| wireguard | Add a WireGuard tunnel by pasting its config, optionally started at boot |
 | updates | Unattended security upgrades |
 | swap | Create, resize or remove a swapfile |
 | docker | Docker Engine and Compose from Docker's repository, docker group |
