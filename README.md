@@ -33,12 +33,12 @@ If you run it as root, it asks which user to configure.
 | packages | Common tools, including git, htop, btop, tmux and build-essential |
 | ssh | Authorized keys, password login, root login, port |
 | firewall | ufw on or off, allow and remove ports |
-| wireguard | Add a WireGuard tunnel by pasting its config, optionally started at boot |
+| wireguard | Add or edit a WireGuard tunnel in an editor (paste the config), optionally started at boot |
 | updates | Unattended security upgrades |
 | swap | Create, resize or remove a swapfile |
 | docker | Docker Engine and Compose from Docker's repository, docker group |
 | github | git, GitHub CLI, git identity, GitHub login, agent co-author lines |
-| agents | Claude Code, Codex, OpenCode, Herdr |
+| agents | Claude Code, Codex, OpenCode, Herdr, and a status line for Claude Code and Codex |
 | plugins | Ponytail, context-mode, and one Playwright MCP server shared by the agents |
 | apps | FreeCAD, SolidCraft and the ArtCraft suite, by profile (office, CAD, creative, multimedia, 3D) or one by one |
 

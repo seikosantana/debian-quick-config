@@ -38,7 +38,12 @@ msg() {
     [ "$(wc -l <<<"$1")" -le 13 ] || opts=(--scrolltext)
     whiptail --title "quick-config" "${opts[@]}" --msgbox -- "$1" 20 70
 }
-yesno() { whiptail --title "quick-config" --yesno -- "$1" 12 70; }
+# prefix the call with DEFAULT=no to highlight No
+yesno() {
+    local opts=()
+    [ "${DEFAULT:-}" != no ] || opts=(--defaultno)
+    whiptail --title "quick-config" "${opts[@]}" --yesno -- "$1" 12 70
+}
 ask()   { whiptail --title "quick-config" --inputbox -- "$1" 11 70 "${2-}" 3>&1 1>&2 2>&3; }
 
 # menu TITLE TEXT tag label [tag label...]; fails on Cancel/Esc
@@ -623,18 +628,22 @@ claude_attribution_state() {
     fi
 }
 
-set_claude_attribution() { # set_claude_attribution on|off
-    local filter='del(.attribution)'
-    [ "$1" = off ] && filter='.attribution = {commit: "", pr: "", sessionUrl: false}'
+claude_settings() { # claude_settings JQ_ARGS...: edit the user's settings.json
     # runs as the user; an unreadable or invalid file is left untouched
     as_user sh -c '
         f=$HOME/.claude/settings.json
         mkdir -p "$HOME/.claude" && { [ -s "$f" ] || echo "{}" >"$f"; } || exit 1
         t=$(mktemp) || exit 1
-        jq "$1" "$f" >"$t" && cat "$t" >"$f"
+        jq "$@" "$f" >"$t" && cat "$t" >"$f"
         rc=$?
         rm -f "$t"
-        exit $rc' sh "$filter"
+        exit $rc' sh "$@"
+}
+
+set_claude_attribution() { # set_claude_attribution on|off
+    local filter='del(.attribution)'
+    [ "$1" = off ] && filter='.attribution = {commit: "", pr: "", sessionUrl: false}'
+    claude_settings "$filter"
 }
 
 attribution_menu() {
@@ -702,15 +711,112 @@ agents_menu() {
             claude "Claude Code: $(has_bin .local/bin/claude)" \
             codex "Codex CLI: $(has_bin .local/bin/codex)" \
             opencode "OpenCode: $(has_bin .opencode/bin/opencode)" \
-            herdr "Herdr Core (hc): $(has_bin .local/bin/herdr-core)") || return
+            herdr "Herdr Core (hc): $(has_bin .local/bin/herdr-core)" \
+            statusline "Status line for Claude Code and Codex") || return
         case $choice in
             claude) need git; user_install "$CLAUDE_INSTALLER" bash ;;
             # non-interactive stops it from launching Codex inside this menu
             codex) user_install "$CODEX_INSTALLER" sh CODEX_NON_INTERACTIVE=1 ;;
             opencode) user_install "$OPENCODE_INSTALLER" bash ;;
             herdr) user_install "$HERDR_INSTALLER" sh ;;
+            statusline) statusline_setup ;;
         esac
     done
+}
+
+# ---------- status line ----------
+
+claude_statusline() {
+    need jq && node_ready || return
+    local f=$user_home/.claude/statusline.js
+    if [ -e "$f" ] || jq -e .statusLine "$user_home/.claude/settings.json" >/dev/null 2>&1; then
+        yesno "Replace the current Claude Code status line?" || return
+    fi
+    as_user mkdir -p "$user_home/.claude" && as_user tee "$f" >/dev/null <<'EOF' &&
+let d='';process.stdin.on('data',c=>d+=c);process.stdin.on('end',()=>{
+const j=JSON.parse(d);const E=String.fromCharCode(27);
+const y=s=>E+'[33m'+s+E+'[0m';
+const m=(j.model&&j.model.display_name)||'';
+const ef=(j.effort&&j.effort.level)||'';
+const cw=j.context_window||{};const rl=j.rate_limits||{};
+const used=cw.total_input_tokens||0;
+const f=n=>n>=1e6?+(n/1e6).toFixed(1)+'M':Math.round(n/1e3)+'k';
+// time until reset: accepts epoch seconds/ms or ISO string
+const until=r=>{
+  if(r==null)return '';
+  let t=typeof r==='number'?(r<1e12?r*1000:r):Date.parse(r);
+  if(!isFinite(t))return '';
+  let s=Math.max(0,Math.round((t-Date.now())/1000));
+  const dd=Math.floor(s/86400),h=Math.floor(s%86400/3600),mm=Math.floor(s%3600/60);
+  return dd?dd+'d'+h+'h':h?h+'h'+mm+'m':mm+'m';
+};
+let out=m;if(ef)out+=' ('+ef+')';
+const ctx=f(used)+'/'+f(cw.context_window_size||0);
+out+=' | Ctx: '+(used>150000?y(ctx):ctx);
+for(const [l,o] of [['5h',rl.five_hour],['7d',rl.seven_day]]){
+  const v=o&&o.used_percentage;
+  if(v!=null){
+    const t=Math.round(v)+'%';
+    const u=until(o.resets_at);
+    out+=' | '+l+': '+(v>80?y(t):t)+(u?' ↻'+u:'');
+  }
+}
+console.log(out);});
+EOF
+        claude_settings --arg c "$(command -v node) $f" '.statusLine = {type: "command", command: $c}' &&
+        msg "Claude Code status line set. Restart Claude Code to see it." ||
+        msg "Could not set the Claude Code status line. Is settings.json valid JSON?"
+}
+
+# replaces the two status line keys in [tui], adding the section if needed
+CODEX_STATUS_AWK='
+function put() {
+    print "status_line = [\"model-with-reasoning\", \"current-dir\", \"thread-name\", \"permissions\", \"context-used\", \"context-window-size\", \"five-hour-limit\", \"weekly-limit\"]"
+    print "status_line_use_colors = true"
+}
+skip { if (/\]/) skip = 0; next }
+/^[[:space:]]*\[/ {
+    tui = /^[[:space:]]*\[tui\][[:space:]]*(#.*)?$/
+    print
+    if (tui) { put(); done = 1 }
+    next
+}
+tui && /^[[:space:]]*status_line(_use_colors)?[[:space:]]*=/ {
+    if (/=[[:space:]]*\[/ && !/\]/) skip = 1
+    next
+}
+{ print }
+END { if (!done) { print "\n[tui]"; put() } }'
+
+codex_statusline() {
+    local f=$user_home/.codex/config.toml
+    # a second [tui] table would stop Codex from loading the file
+    if grep -qE '^[[:space:]]*tui[[:space:]]*[.=]' "$f" 2>/dev/null; then
+        msg "$f sets tui in a form this tool does not edit. Nothing changed."
+        return
+    fi
+    if grep -qE '^[[:space:]]*status_line[[:space:]]*=' "$f" 2>/dev/null; then
+        yesno "Replace the current Codex status line?" || return
+    fi
+    as_user sh -c '
+        f=$HOME/.codex/config.toml
+        mkdir -p "$HOME/.codex" && touch "$f" || exit 1
+        t=$(mktemp) || exit 1
+        awk "$1" "$f" >"$t" && cat "$t" >"$f"
+        rc=$?
+        rm -f "$t"
+        exit $rc' sh "$CODEX_STATUS_AWK" &&
+        msg "Codex status line set. Restart Codex to see it." ||
+        msg "Could not edit $f."
+}
+
+statusline_setup() {
+    local claude codex
+    claude=$(agent_path claude)
+    codex=$(agent_path codex)
+    [ -n "$claude$codex" ] || { msg "Install Claude Code or Codex first."; return; }
+    [ -z "$claude" ] || ! yesno "Set up the status line for Claude Code?" || claude_statusline
+    [ -z "$codex" ] || ! yesno "Set up the status line for Codex?" || codex_statusline
 }
 
 # ---------- plugins and shared browser ----------
@@ -1160,45 +1266,62 @@ apps_menu() {
 
 # ---------- wireguard ----------
 
-# wg_add: save a pasted config as $WG_DIR/NAME.conf, then optionally start it
-wg_add() {
-    local name file tmp hooks warn=""
-    need wireguard-tools || return
-    name=$(ask "Tunnel name (max 15 characters):" wg0) || return
-    [[ $name =~ ^[a-zA-Z0-9][a-zA-Z0-9_=+.-]{0,14}$ ]] || { msg "Invalid tunnel name."; return; }
-    file=$WG_DIR/$name.conf
-    if ip link show "$name" >/dev/null 2>&1; then
-        msg "$name is already up. Stop it first (sudo systemctl stop wg-quick@$name) or use another name."
-        return
+# wg_edit NAME TMP: edit TMP until it passes the checks, then save it; fails if nothing was saved
+wg_edit() {
+    local name=$1 tmp=$2 file=$WG_DIR/$1.conf editor=${EDITOR:-} hooks err
+    if [ -z "$editor" ] || ! command -v "${editor%% *}" >/dev/null; then
+        need nano || return 1
+        editor=nano
     fi
-    [ ! -e "$file" ] || yesno "$file exists. Replace it?" || return
-
-    tmp=$(mktemp) || return # mode 600: the config holds a private key
-    clear
-    echo "Paste the whole config, press Enter, then Ctrl-D."
-    cat >"$tmp"
-    clear # keep the key off the screen
-    sed -i 's/\r$//' "$tmp"
-    if ! grep -qiE '^[[:space:]]*\[Interface\]' "$tmp" || ! grep -qiE '^[[:space:]]*PrivateKey[[:space:]]*=' "$tmp"; then
-        rm -f "$tmp"
-        msg "Not a WireGuard config: it needs [Interface] and PrivateKey. Nothing saved."
-        return
-    fi
-    # wg-quick runs these lines as root
-    hooks=$(grep -iE '^[[:space:]]*(Pre|Post)(Up|Down)[[:space:]]*=' "$tmp")
-    if [ -n "$hooks" ]; then
-        msg "This config runs these commands as root:
+    [ ! -e "$file" ] || cat "$file" >"$tmp" || return 1
+    while true; do
+        clear
+        $editor "$tmp" || { msg "$editor failed. Nothing saved."; return 1; }
+        [ -s "$tmp" ] || { msg "The config is empty. Nothing saved."; return 1; }
+        sed -i 's/\r$//' "$tmp"
+        err=""
+        if ! grep -qiE '^[[:space:]]*\[Interface\]' "$tmp" || ! grep -qiE '^[[:space:]]*PrivateKey[[:space:]]*=' "$tmp"; then
+            err="Not a WireGuard config: it needs [Interface] and PrivateKey."
+        # on restart, SaveConfig writes the running settings over the file
+        elif ip link show "$name" >/dev/null 2>&1 && grep -qiE '^[[:space:]]*SaveConfig[[:space:]]*=[[:space:]]*true' "$tmp"; then
+            err="$name is running, so SaveConfig = true would undo your edits. Remove that line or stop the tunnel first."
+        else
+            # wg-quick runs these lines as root
+            hooks=$(grep -iE '^[[:space:]]*(Pre|Post)(Up|Down)[[:space:]]*=' "$tmp")
+            if [ -n "$hooks" ]; then
+                msg "This config runs these commands as root:
 
 $hooks"
-        yesno "Save it only if you trust them. Save?" || { rm -f "$tmp"; return; }
-    fi
-    if { [ -d "$WG_DIR" ] || install -d -m 700 "$WG_DIR"; } && install -m 600 "$tmp" "$file"; then
-        rm -f "$tmp"
-    else
-        rm -f "$tmp"
-        msg "Could not save $file."
+                yesno "Save it only if you trust them. Save?" || err="Not saved."
+            fi
+        fi
+        [ -n "$err" ] || break
+        yesno "$err
+Edit again? No discards your changes." || return 1
+    done
+    { [ -d "$WG_DIR" ] || install -d -m 700 "$WG_DIR"; } && install -m 600 "$tmp" "$file" ||
+        { msg "Could not save $file."; return 1; }
+}
+
+# add or edit a tunnel, then optionally start or restart it
+wg_tunnel() {
+    local name file before warn=""
+    need wireguard-tools || return
+    name=$(ask "Tunnel name, new or existing (max 15 characters):" wg0) || return
+    [[ $name =~ ^[a-zA-Z0-9][a-zA-Z0-9_=+.-]{0,14}$ ]] || { msg "Invalid tunnel name."; return; }
+    file=$WG_DIR/$name.conf
+    if [ ! -e "$file" ] && ip link show "$name" >/dev/null 2>&1; then
+        msg "A network interface named $name already exists. Use another name."
         return
     fi
+
+    before=$(cat "$file" 2>/dev/null)
+    # the subshell's trap removes the copy of the private key, even on Ctrl-C
+    (
+        tmp=$(mktemp) || exit 1
+        trap 'rm -f "$tmp"' EXIT
+        wg_edit "$name" "$tmp"
+    ) || return
 
     if grep -qiE '^[[:space:]]*DNS[[:space:]]*=' "$file" && ! command -v resolvconf >/dev/null; then
         need openresolv || msg "Without resolvconf, a config with a DNS line will not start."
@@ -1206,6 +1329,22 @@ $hooks"
     grep -qiE '^[[:space:]]*AllowedIPs[[:space:]]*=.*/0[[:space:]]*(,|#|$)' "$file" &&
         warn="
 It routes ALL traffic through the VPN, which can cut off an SSH session."
+
+    if ip link show "$name" >/dev/null 2>&1; then
+        if [ "$(cat "$file")" = "$before" ]; then
+            msg "No changes. To restart anyway: sudo systemctl restart wg-quick@$name"
+            return
+        fi
+        if ! systemctl is-active --quiet "wg-quick@$name"; then
+            msg "Saved. $name was not started by systemd, so restart it yourself to apply."
+            return
+        fi
+        DEFAULT=no yesno "Saved $file.
+Restart $name now to apply it? This can cut off an SSH session using it.$warn" || return
+        # one systemctl call, so it finishes even if this session drops
+        run systemctl restart "wg-quick@$name"
+        return
+    fi
     yesno "Saved $file.
 Start it now and at every boot?$warn" || return
     # don't leave a tunnel that failed to start enabled for the next boot
@@ -1271,7 +1410,7 @@ main() {
             packages "Install common tools" \
             ssh "SSH server" \
             firewall "Firewall (ufw)" \
-            wireguard "Add a WireGuard VPN config" \
+            wireguard "Add or edit a WireGuard tunnel" \
             updates "Automatic security updates" \
             swap "Swapfile" \
             docker "Docker Engine and Compose" \
@@ -1287,7 +1426,7 @@ main() {
             packages) packages_menu ;;
             ssh) ssh_menu ;;
             firewall) firewall_menu ;;
-            wireguard) wg_add ;;
+            wireguard) wg_tunnel ;;
             updates) auto_menu ;;
             swap) swap_menu ;;
             docker) docker_menu ;;
